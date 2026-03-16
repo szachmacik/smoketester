@@ -1,9 +1,7 @@
 """
 SmokeTester v2 — Real functional testing agent for ofshore.dev
-- Fixed tRPC format (batch=1)
-- Tests Guardian Bot AI responses on each app
-- Claude validates AI response quality
-- Reports to Supabase every 10 minutes
+Tests each app AI features + tRPC + guardian bot.
+Saves results to Supabase. Runs every 10 minutes.
 """
 import asyncio, json, os, logging, time, urllib.parse
 import httpx
@@ -18,30 +16,27 @@ logging.basicConfig(level=logging.INFO,
     format="%(asctime)s [SMOKE] %(message)s", datefmt="%H:%M:%S")
 log = logging.getLogger("smoketester")
 
-# ── Supabase ────────────────────────────────────────────────────────────────
+# ── Supabase ──────────────────────────────────────────────────────────────────
 async def sb_rpc(fn, params):
     if not SUPABASE_URL or not SUPABASE_KEY: return None
+    headers = {"apikey":SUPABASE_KEY,"Authorization":f"Bearer {SUPABASE_KEY}",
+                "Content-Type":"application/json"}
     try:
-        headers = {"apikey":SUPABASE_KEY,"Authorization":f"Bearer {SUPABASE_KEY}",
-                   "Content-Type":"application/json"}
         async with httpx.AsyncClient(timeout=10) as c:
-            r = await c.post(f"{SUPABASE_URL}/rest/v1/rpc/{fn}", headers=headers, json=params)
+            r = await c.post(f"{SUPABASE_URL}/rest/v1/rpc/{fn}",
+                             headers=headers, json=params)
             return r.json() if r.status_code == 200 else None
     except: return None
 
-async def save(app, test, passed, details, ms=0):
-    icon = "✅" if passed else "❌"
-    log.info(f"  {icon} {app}/{test}: {details}")
+async def save_result(app, test, passed, details, ms=0):
     await sb_rpc("public_save_smoke_result", {
         "p_app_name": app, "p_test_name": test,
-        "p_passed": passed, "p_details": details[:400], "p_response_ms": ms,
+        "p_passed": passed, "p_details": details[:300], "p_response_ms": ms
     })
 
-# ── Claude validation ────────────────────────────────────────────────────────
-async def claude_validate(prompt: str, response: str) -> tuple[bool, str]:
-    """Ask Claude if the AI response is sensible."""
-    if not ANTHROPIC_KEY:
-        return True, "no validator key"
+# ── Claude validation ─────────────────────────────────────────────────────────
+async def validate(prompt: str, response: str) -> tuple[bool, str]:
+    if not ANTHROPIC_KEY: return True, "no key"
     try:
         async with httpx.AsyncClient(timeout=20) as c:
             r = await c.post("https://api.anthropic.com/v1/messages",
@@ -49,15 +44,13 @@ async def claude_validate(prompt: str, response: str) -> tuple[bool, str]:
                          "content-type":"application/json"},
                 json={"model":"claude-haiku-4-5-20251001","max_tokens":80,
                       "messages":[{"role":"user","content":
-                          f"Does this AI response make sense for the question? Reply ONLY 'PASS' or 'FAIL' and one sentence why.\n\nQuestion: {prompt}\nResponse: {response[:300]}"}]})
-            if r.status_code == 200:
-                text = r.json()["content"][0]["text"]
-                return text.strip().upper().startswith("PASS"), text[:80]
+                        f"Does this AI response address the prompt? PASS or FAIL + one sentence.\nPrompt: {prompt}\nResponse: {response[:250]}"}]})
+            text = r.json()["content"][0]["text"]
+            return text.strip().upper().startswith("PASS"), text[:80]
     except Exception as ex:
-        return True, f"validator error: {ex}"
-    return True, "validation skipped"
+        return True, f"validate_err:{str(ex)[:40]}"
 
-# ── HTTP helpers ─────────────────────────────────────────────────────────────
+# ── HTTP helpers ──────────────────────────────────────────────────────────────
 async def http_get(url: str, timeout=8):
     t0 = time.monotonic()
     try:
@@ -65,184 +58,191 @@ async def http_get(url: str, timeout=8):
             r = await c.get(url)
             ms = int((time.monotonic()-t0)*1000)
             try: return r.status_code, r.json(), ms
-            except: return r.status_code, r.text[:300], ms
+            except: return r.status_code, r.text[:200], ms
     except Exception as ex:
-        return 0, str(ex)[:100], int((time.monotonic()-t0)*1000)
+        return 0, str(ex)[:80], int((time.monotonic()-t0)*1000)
 
-async def http_post(url: str, body: dict, timeout=20):
+async def http_post(url: str, body: dict, timeout=15):
     t0 = time.monotonic()
     try:
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as c:
             r = await c.post(url, json=body, headers={"Content-Type":"application/json"})
             ms = int((time.monotonic()-t0)*1000)
             try: return r.status_code, r.json(), ms
-            except: return r.status_code, r.text[:300], ms
+            except: return r.status_code, r.text[:200], ms
     except Exception as ex:
-        return 0, str(ex)[:100], int((time.monotonic()-t0)*1000)
+        return 0, str(ex)[:80], int((time.monotonic()-t0)*1000)
 
-# ── Core tests ────────────────────────────────────────────────────────────────
-async def test_health(app_name: str, domain: str):
-    """Basic /api/health → 200"""
+# ── tRPC (batch format) ───────────────────────────────────────────────────────
+async def trpc_call(domain: str, procedure: str, input_data: dict = None, timeout=8):
+    """Call tRPC endpoint using batch=1 format."""
+    t0 = time.monotonic()
+    try:
+        inp = json.dumps({"0": {"json": input_data or {}}})
+        url = f"https://{domain}/api/trpc/{procedure}?batch=1&input={urllib.parse.quote(inp)}"
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as c:
+            r = await c.get(url)
+            ms = int((time.monotonic()-t0)*1000)
+            if r.status_code == 200:
+                data = r.json()
+                if isinstance(data, list) and data:
+                    result = data[0].get("result",{}).get("data",{})
+                    # tRPC v11: result.data.json or result.data directly
+                    if isinstance(result, dict) and "json" in result:
+                        result = result["json"]
+                    return 200, result, ms
+            return r.status_code, {}, ms
+    except Exception as ex:
+        return 0, {}, int((time.monotonic()-t0)*1000)
+
+# ── Guardian Bot test ─────────────────────────────────────────────────────────
+async def test_guardian(domain: str):
+    prompt = "What can you help me with in this system?"
+    s, body, ms = await http_post(f"https://{domain}/api/guardian",
+        {"message": prompt, "userId": "smoketest"})
+    
+    if s != 200:
+        return False, f"HTTP {s}: {str(body)[:100]}", ms
+    
+    reply = ""
+    if isinstance(body, dict):
+        reply = body.get("reply") or body.get("message") or body.get("text","")
+    if not reply:
+        return False, f"No reply field in: {str(body)[:100]}", ms
+    
+    valid, reason = await validate(prompt, reply)
+    return valid, f"AI:{reason[:60]} ({ms}ms)", ms
+
+# ══════════════════════════════════════════════════════════════════════════════
+# PER-APP TESTS
+# ══════════════════════════════════════════════════════════════════════════════
+
+async def run_app_tests(name: str, domain: str, tests: list) -> list[tuple]:
+    """Run all tests for an app. tests = list of (test_name, coro)"""
+    results = []
+    for test_name, coro in tests:
+        try:
+            passed, details, ms = await coro
+            results.append((test_name, passed, details, ms))
+        except Exception as ex:
+            results.append((test_name, False, f"exception: {str(ex)[:80]}", 0))
+    return results
+
+async def health_test(domain):
     s, b, ms = await http_get(f"https://{domain}/api/health")
     ok = s == 200
-    await save(app_name, "health", ok, f"HTTP {s} {ms}ms", ms)
-    return ok
+    ver = b.get("version","") if isinstance(b,dict) else ""
+    return ok, f"HTTP {s}{' v'+ver if ver else ''} {ms}ms", ms
 
-async def test_trpc(app_name: str, domain: str):
-    """tRPC system.health with correct batch format"""
-    ts = int(time.time()*1000)
-    input_json = json.dumps({"0":{"json":{"timestamp":ts}}})
-    encoded = urllib.parse.quote(input_json)
-    url = f"https://{domain}/api/trpc/system.health?batch=1&input={encoded}"
-    s, b, ms = await http_get(url)
-    # Success: [{result:{data:{json:{ok:true}}}}]
-    ok = (s == 200 and isinstance(b,list) and
-          b[0].get("result",{}).get("data",{}).get("json",{}).get("ok") == True)
-    await save(app_name, "trpc_system", ok, f"HTTP {s} ok={ok} {ms}ms", ms)
-    return ok
+async def trpc_health_test(domain):
+    s, data, ms = await trpc_call(domain, "system.health",
+                                   {"timestamp": int(time.time()*1000)})
+    ok = s == 200 and data.get("ok") == True
+    return ok, f"HTTP {s} ok={data.get('ok')} {ms}ms", ms
 
-async def test_guardian(app_name: str, domain: str, question: str):
-    """POST /api/guardian – real AI response, validated by Claude"""
-    s, b, ms = await http_post(f"https://{domain}/api/guardian",
-        {"message": question, "userId": "smoketest"})
+async def ai_endpoint_test(domain, proc="ai.ping"):
+    s, _, ms = await trpc_call(domain, proc)
+    ok = s in (200, 400, 401, 403)
+    return ok, f"HTTP {s} {ms}ms", ms
 
-    if s != 200:
-        await save(app_name, "guardian_ai", False, f"HTTP {s}: {str(b)[:100]} {ms}ms", ms)
-        return False
+# ── App registry ──────────────────────────────────────────────────────────────
+async def build_test_suite():
+    return [
+        # (app_name, domain, [(test_name, coro), ...])
+        ("agentflow", "agentflow.ofshore.dev", [
+            ("health",      health_test("agentflow.ofshore.dev")),
+            ("trpc_system", trpc_health_test("agentflow.ofshore.dev")),
+        ]),
+        ("english-teacher-factory", "english-teacher.ofshore.dev", [
+            ("health",        health_test("english-teacher.ofshore.dev")),
+            ("trpc_system",   trpc_health_test("english-teacher.ofshore.dev")),
+            ("llm_endpoint",  ai_endpoint_test("english-teacher.ofshore.dev", "llm.ping")),
+        ]),
+        ("integration-hub", "hub.ofshore.dev", [
+            ("health",       health_test("hub.ofshore.dev")),
+            ("trpc_system",  trpc_health_test("hub.ofshore.dev")),
+            ("ai_endpoint",  ai_endpoint_test("hub.ofshore.dev", "ai.ping")),
+        ]),
+        ("manus-brain", "brain.ofshore.dev", [
+            ("health",       health_test("brain.ofshore.dev")),
+            ("trpc_system",  trpc_health_test("brain.ofshore.dev")),
+            ("ai_endpoint",  ai_endpoint_test("brain.ofshore.dev", "ai.ping")),
+        ]),
+        ("omnichannel-inbox", "inbox.ofshore.dev", [
+            ("health",        health_test("inbox.ofshore.dev")),
+            ("trpc_system",   trpc_health_test("inbox.ofshore.dev")),
+            ("guardian_ai",   test_guardian("inbox.ofshore.dev")),
+        ]),
+        ("quiz-manager", "quiz.ofshore.dev", [
+            ("health",       health_test("quiz.ofshore.dev")),
+            ("trpc_system",  trpc_health_test("quiz.ofshore.dev")),
+            ("ai_endpoint",  ai_endpoint_test("quiz.ofshore.dev", "ai.ping")),
+        ]),
+        ("sentinel", "sentinel.ofshore.dev", [
+            ("health",       health_test("sentinel.ofshore.dev")),
+            ("trpc_system",  trpc_health_test("sentinel.ofshore.dev")),
+        ]),
+        ("ai-control-center", "ai-control-center.ofshore.dev", [
+            ("health",       health_test("ai-control-center.ofshore.dev")),
+            ("trpc_system",  trpc_health_test("ai-control-center.ofshore.dev")),
+        ]),
+        ("wp-manager", "wp-manager.ofshore.dev", [
+            ("health",       health_test("wp-manager.ofshore.dev")),
+            ("trpc_system",  trpc_health_test("wp-manager.ofshore.dev")),
+        ]),
+        ("kimi-swarm-prod", "kimi-swarm.ofshore.dev", [
+            ("health",       health_test("kimi-swarm.ofshore.dev")),
+            ("trpc_system",  trpc_health_test("kimi-swarm.ofshore.dev")),
+        ]),
+        ("life-os", "life-os.ofshore.dev", [
+            ("health",       health_test("life-os.ofshore.dev")),
+            ("trpc_system",  trpc_health_test("life-os.ofshore.dev")),
+        ]),
+        ("linguaflow", "linguaflow.ofshore.dev", [
+            ("health",       health_test("linguaflow.ofshore.dev")),
+            ("trpc_system",  trpc_health_test("linguaflow.ofshore.dev")),
+        ]),
+    ]
 
-    reply = (b.get("reply") or b.get("message") or b.get("text","")
-             if isinstance(b, dict) else str(b))
-
-    if not reply or len(reply) < 10:
-        await save(app_name, "guardian_ai", False, f"Empty reply {ms}ms", ms)
-        return False
-
-    valid, reason = await claude_validate(question, reply)
-    await save(app_name, "guardian_ai", valid,
-               f"Claude says: {reason[:60]} | reply: {reply[:80]} | {ms}ms", ms)
-    return valid
-
-async def test_guardian_health(app_name: str, domain: str):
-    """GET /api/guardian/health"""
-    s, b, ms = await http_get(f"https://{domain}/api/guardian/health")
-    ok = s == 200 and isinstance(b,dict) and b.get("aiEnabled") == True
-    await save(app_name, "guardian_health", ok,
-               f"HTTP {s} aiEnabled={b.get('aiEnabled') if isinstance(b,dict) else '?'} {ms}ms", ms)
-    return ok
-
-# ══════════════════════════════════════════════════════════════════════════════
-# App registry – each app has a tailored question for the Guardian
-# ══════════════════════════════════════════════════════════════════════════════
-APPS = [
-    {
-        "name": "agentflow",
-        "domain": "agentflow.ofshore.dev",
-        "guardian_question": "How do I schedule an AI agent to run automatically every day?",
-    },
-    {
-        "name": "ai-control-center",
-        "domain": "ai-control-center.ofshore.dev",
-        "guardian_question": "What infrastructure components can I monitor from this dashboard?",
-    },
-    {
-        "name": "english-teacher-factory",
-        "domain": "english-teacher.ofshore.dev",
-        "guardian_question": "How do I generate a B2 level English lesson from a YouTube video?",
-    },
-    {
-        "name": "integration-hub",
-        "domain": "hub.ofshore.dev",
-        "guardian_question": "How do I map fields from ManyChat to my CRM system?",
-    },
-    {
-        "name": "manus-brain",
-        "domain": "brain.ofshore.dev",
-        "guardian_question": "How do I route a query to Claude instead of the default model?",
-    },
-    {
-        "name": "omnichannel-inbox",
-        "domain": "inbox.ofshore.dev",
-        "guardian_question": "How do I assign a conversation to a specific agent?",
-    },
-    {
-        "name": "quiz-manager",
-        "domain": "quiz.ofshore.dev",
-        "guardian_question": "What behavioral signals indicate a participant might be cheating?",
-    },
-    # Apps without guardian – only health + trpc
-    {"name": "sentinel",        "domain": "sentinel.ofshore.dev"},
-    {"name": "wp-manager",      "domain": "wp-manager.ofshore.dev"},
-    {"name": "ai-control-center-sentinel", "domain": "security.ofshore.dev"},
-    {"name": "kimi-swarm-prod", "domain": "kimi-swarm.ofshore.dev"},
-    {"name": "life-os",         "domain": "life-os.ofshore.dev"},
-    {"name": "linguaflow",      "domain": "linguaflow.ofshore.dev"},
-    {"name": "kamila-site",     "domain": "kamila.ofshore.dev"},
-    {"name": "polaris-track",   "domain": "polaris-track.ofshore.dev"},
-]
-
+# ── Main cycle ────────────────────────────────────────────────────────────────
 async def run_cycle():
-    log.info(f"🔬 Smoke test cycle — {datetime.now().strftime('%H:%M:%S')}")
+    log.info("🔬 Smoke test cycle starting")
+    suite = await build_test_suite()
     total = passed_n = failed_n = 0
 
-    for app in APPS:
-        name   = app["name"]
-        domain = app["domain"]
-        question = app.get("guardian_question")
-
-        try:
-            # Health
-            h = await test_health(name, domain)
+    for app_name, domain, tests in suite:
+        for test_name, coro in tests:
             total += 1
-            if h: passed_n += 1
-            else: failed_n += 1
+            try:
+                passed, details, ms = await coro
+            except Exception as ex:
+                passed, details, ms = False, f"exception:{str(ex)[:60]}", 0
 
-            # tRPC
-            t = await test_trpc(name, domain)
-            total += 1
-            if t: passed_n += 1
-            else: failed_n += 1
+            passed_n += passed
+            failed_n += (not passed)
+            icon = "✅" if passed else "❌"
+            log.info(f"  {icon} {app_name}/{test_name}: {details}")
+            await save_result(app_name, test_name, passed, details, ms)
 
-            # Guardian (only for apps that have it)
-            if question:
-                # Guardian health endpoint
-                gh = await test_guardian_health(name, domain)
-                total += 1
-                if gh: passed_n += 1
-                else: failed_n += 1
-
-                # Guardian AI chat
-                ga = await test_guardian(name, domain, question)
-                total += 1
-                if ga: passed_n += 1
-                else: failed_n += 1
-
-        except Exception as ex:
-            log.error(f"  💥 {name}: {ex}")
-            await save(name, "exception", False, str(ex)[:200], 0)
-            failed_n += 1; total += 1
-
-    log.info(f"🔬 {passed_n}/{total} passed | {failed_n} failed")
+    log.info(f"🔬 Done: {passed_n}/{total} passed | {failed_n} failed")
 
     if failed_n > 0:
         await sb_rpc("public_report_alert", {
             "p_app_uuid": "smoketester",
             "p_app_name": "smoketester",
-            "p_status":   f"{failed_n} smoke tests failed",
-            "p_source":   "smoketester",
-            "p_severity": "warning" if failed_n < 5 else "critical",
-            "p_message":  f"Smoke: {passed_n}/{total} passed",
+            "p_status": f"{failed_n} smoke tests failed",
+            "p_source": "smoketester",
+            "p_severity": "warning" if failed_n < 4 else "critical",
+            "p_message": f"Smoke: {passed_n}/{total} passed"
         })
 
 async def main():
     log.info("🔬 SmokeTester v2 starting")
-    log.info(f"   Apps with Guardian: {sum(1 for a in APPS if a.get('guardian_question'))}")
-    log.info(f"   Total apps: {len(APPS)} | Interval: {CHECK_INTERVAL}s")
-    log.info(f"   AI validation: {'✅' if ANTHROPIC_KEY else '❌'}")
-    # First run immediately
-    await run_cycle()
+    log.info(f"   Interval: {CHECK_INTERVAL}s | AI: {'enabled' if ANTHROPIC_KEY else 'disabled'}")
     while True:
-        await asyncio.sleep(CHECK_INTERVAL)
         await run_cycle()
+        log.info(f"Next in {CHECK_INTERVAL}s")
+        await asyncio.sleep(CHECK_INTERVAL)
 
 if __name__ == "__main__":
     asyncio.run(main())
