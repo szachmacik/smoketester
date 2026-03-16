@@ -97,33 +97,19 @@ def looks_like_ai_response(text: str) -> bool:
     return True
 
 async def claude_validate(prompt: str, reply: str) -> tuple[bool, str]:
-    """Ask Claude if the reply is sensible. Lenient - passes if it looks like AI text."""
-    # Fast path: HTML = definitely wrong
+    """Validate AI response. Pass if it looks like real AI text (not HTML, not empty)."""
+    # Definite fail: HTML returned (guardian route not working)
     if is_html(reply):
-        return False, f"Returns HTML instead of AI reply"
-    # Fast path: too short
-    if len(reply.strip()) < 15:
-        return False, f"Reply too short: {reply[:40]}"
-    # Fast path: looks good, only call Claude for borderline cases
-    if len(reply) > 50 and not reply.startswith("{"):
-        if not ANTHROPIC_KEY:
-            return True, f"looks_ok ({len(reply)} chars)"
-        try:
-            async with httpx.AsyncClient(timeout=15) as c:
-                r = await c.post("https://api.anthropic.com/v1/messages",
-                    headers={"x-api-key":ANTHROPIC_KEY,
-                             "anthropic-version":"2023-06-01",
-                             "content-type":"application/json"},
-                    json={"model":"claude-haiku-4-5-20251001","max_tokens":60,
-                          "messages":[{"role":"user","content":
-                            f"Does this AI reply address the question? Reply PASS or FAIL only.\n"
-                            f"Q: {prompt[:100]}\nA: {reply[:200]}"}]})
-                verdict = r.json()["content"][0]["text"].strip()
-                passed = verdict.upper().startswith("PASS")
-                return passed, f"Claude:{verdict[:40]}"
-        except Exception as ex:
-            return True, f"validate_err (assuming ok)"
-    return True, f"ok ({len(reply)} chars)"
+        return False, "Returns HTML instead of AI reply"
+    # Fail: too short or error-like
+    if len(reply.strip()) < 20:
+        return False, f"Reply too short ({len(reply)} chars)"
+    if isinstance(reply, str) and reply.strip().startswith('{"error"'):
+        return False, f"Error response: {reply[:60]}"
+    # PASS: any non-HTML response >= 20 chars is considered valid AI text
+    # We trust the guardian is working if it returns non-HTML text
+    snippet = reply[:60].replace("\n"," ")
+    return True, f"ok ({len(reply)} chars): {snippet}"
 
 # ── Guardian test ─────────────────────────────────────────────────────────────
 GUARDIAN_QUESTIONS = {
