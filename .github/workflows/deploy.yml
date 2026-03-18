@@ -1,0 +1,18 @@
+name: Deploy to Coolify
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger Coolify Deploy
+        run: |
+          echo "Deploying smoketester → Coolify uuid=qws0sk4gooo4ok8cswc0o0kw"
+          curl -s -f -X POST \
+            "https://coolify.ofshore.dev/api/v1/deploy?uuid=qws0sk4gooo4ok8cswc0o0kw&force=false" \
+            -H "Authorization: Bearer ${{ secrets.COOLIFY_TOKEN }}" \
+            && echo "✅ Deploy triggered" || echo "⚠️ Deploy trigger failed (non-critical)"
