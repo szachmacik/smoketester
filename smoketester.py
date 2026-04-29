@@ -1,3 +1,10 @@
+# HOLON-META: {
+#   purpose: "smoketester",
+#   morphic_field: "agent-state:4c67a2b1-6830-44ec-97b1-7c8f93722add",
+#   startup_protocol: "READ morphic_field + biofield_external + em_grid",
+#   wiki: "32d6d069-74d6-8164-a6d5-f41c3d26ae9b"
+# }
+
 """
 SmokeTester v3 — Real functional testing for ofshore.dev
 - Correct tRPC batch=1 format
