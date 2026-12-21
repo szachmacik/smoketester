@@ -14,7 +14,6 @@ SmokeTester v3 — Real functional testing for ofshore.dev
 """
 import asyncio, json, os, logging, time, urllib.parse
 import httpx
-from datetime import datetime, timezone
 
 SUPABASE_URL   = os.environ.get("SUPABASE_URL","")
 SUPABASE_KEY   = os.environ.get("SUPABASE_KEY","")
@@ -92,8 +91,10 @@ async def trpc(domain, proc, inp=None, timeout=8):
 
 # ── AI Validation ─────────────────────────────────────────────────────────────
 def is_html(text: str) -> bool:
-    return isinstance(text, str) and text.strip().startswith("<!doctype") or \
-           (isinstance(text, str) and "<html" in text[:100])
+    # Case-insensitive: "<!DOCTYPE html>" is the usual spelling and must not pass as AI text.
+    if not isinstance(text, str): return False
+    head = text.strip()[:200].lower()
+    return head.startswith("<!doctype") or "<html" in head
 
 def looks_like_ai_response(text: str) -> bool:
     """Basic heuristic: not HTML, has some content, not an error."""
@@ -195,9 +196,6 @@ APP_SUITE = [
     ("quiz-manager",           "quiz.ofshore.dev",               True,  [("ai_endpoint","ai.ping")]),
     ("sentinel",               "sentinel.ofshore.dev",           False, []),
     ("wp-manager",             "wp-manager.ofshore.dev",         False, []),
-    ("ai-control-center",      "ai-control-center.ofshore.dev",  True,  []),
-    ("sentinel",                "sentinel.ofshore.dev",           False, []),
-    ("wp-manager",              "wp-manager.ofshore.dev",         False, []),
     ("openmanus",               "openmanus.ofshore.dev",          False, []),
     ("kimi-swarm-prod",        "kimi-swarm.ofshore.dev",         False, []),
     ("life-os",                "life-os.ofshore.dev",            False, []),
