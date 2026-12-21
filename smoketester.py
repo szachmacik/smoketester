@@ -180,7 +180,7 @@ async def test_trpc_system(domain):
 
 async def test_ai_ping(domain, proc="ai.ping"):
     s, _, ms = await trpc(domain, proc)
-    ok = s in (200, 400, 401, 403)
+    ok = s in (200, 400)  # 401/403 indicate an auth failure, not a healthy AI endpoint
     return ok, f"HTTP {s} {ms}ms", ms
 
 # ── App test definitions ───────────────────────────────────────────────────────
