@@ -18,7 +18,12 @@ import httpx
 SUPABASE_URL   = os.environ.get("SUPABASE_URL","")
 SUPABASE_KEY   = os.environ.get("SUPABASE_KEY","")
 ANTHROPIC_KEY  = os.environ.get("ANTHROPIC_API_KEY","")
-CHECK_INTERVAL = int(os.environ.get("CHECK_INTERVAL","600"))
+try:
+    CHECK_INTERVAL = int(os.environ.get("CHECK_INTERVAL", "600"))
+except ValueError:
+    CHECK_INTERVAL = 600
+CHECK_INTERVAL = max(60, min(CHECK_INTERVAL, 86400))
+ENABLE_GUARDIAN_SMOKE_TESTS = os.environ.get("ENABLE_GUARDIAN_SMOKE_TESTS", "false").lower() == "true"
 
 logging.basicConfig(level=logging.INFO,
     format="%(asctime)s [SMOKE] %(message)s", datefmt="%H:%M:%S")
@@ -144,7 +149,11 @@ async def test_guardian(app_name: str, domain: str) -> list[tuple]:
                          f"HTTP {s}: {str(body)[:80]} {ms}ms", ms))
         return results  # No point testing AI if health fails
 
-    # 2. Real AI question
+    # 2. Real AI question — opt-in because each run may consume paid model/API credits.
+    if not ENABLE_GUARDIAN_SMOKE_TESTS:
+        results.append(("guardian_ai", True, "SKIPPED (ENABLE_GUARDIAN_SMOKE_TESTS is false)", 0))
+        return results
+
     question = GUARDIAN_QUESTIONS.get(app_name, "What can you help me with?")
     s2, body2, ms2 = await post(f"{base}/api/guardian",
         {"message": question, "userId": "smoketest"})
