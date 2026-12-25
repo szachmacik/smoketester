@@ -17,8 +17,11 @@ import httpx
 
 SUPABASE_URL   = os.environ.get("SUPABASE_URL","")
 SUPABASE_KEY   = os.environ.get("SUPABASE_KEY","")
-ANTHROPIC_KEY  = os.environ.get("ANTHROPIC_API_KEY","")
-CHECK_INTERVAL = int(os.environ.get("CHECK_INTERVAL","600"))
+try:
+    CHECK_INTERVAL = max(60, min(int(os.environ.get("CHECK_INTERVAL", "600")), 3600))
+except ValueError:
+    CHECK_INTERVAL = 600
+ENABLE_GUARDIAN_TESTS = os.environ.get("ENABLE_GUARDIAN_TESTS", "false").lower() == "true"
 
 logging.basicConfig(level=logging.INFO,
     format="%(asctime)s [SMOKE] %(message)s", datefmt="%H:%M:%S")
@@ -34,7 +37,7 @@ async def sb_rpc(fn, params):
             r = await c.post(f"{SUPABASE_URL}/rest/v1/rpc/{fn}",
                              headers=headers, json=params)
             return r.json() if r.status_code == 200 else None
-    except: return None
+    except Exception: return None
 
 async def save(app, test, passed, details, ms=0):
     log.info(f"  {'✅' if passed else '❌'} {app}/{test}: {details}")
@@ -48,7 +51,7 @@ async def save(app, test, passed, details, ms=0):
 async def get(url, timeout=8):
     t0 = time.monotonic()
     try:
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as c:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as c:
             r = await c.get(url)
             ms = int((time.monotonic()-t0)*1000)
             try: return r.status_code, r.json(), ms
@@ -59,7 +62,7 @@ async def get(url, timeout=8):
 async def post(url, body, timeout=20):
     t0 = time.monotonic()
     try:
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as c:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as c:
             r = await c.post(url, json=body,
                              headers={"Content-Type":"application/json"})
             ms = int((time.monotonic()-t0)*1000)
@@ -75,7 +78,7 @@ async def trpc(domain, proc, inp=None, timeout=8):
         payload = json.dumps({"0": {"json": inp or {}}})
         url = (f"https://{domain}/api/trpc/{proc}"
                f"?batch=1&input={urllib.parse.quote(payload)}")
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as c:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as c:
             r = await c.get(url)
             ms = int((time.monotonic()-t0)*1000)
             if r.status_code == 200:
@@ -181,7 +184,7 @@ async def test_trpc_system(domain):
 
 async def test_ai_ping(domain, proc="ai.ping"):
     s, _, ms = await trpc(domain, proc)
-    ok = s in (200, 400, 401, 403)
+    ok = s == 200
     return ok, f"HTTP {s} {ms}ms", ms
 
 # ── App test definitions ───────────────────────────────────────────────────────
@@ -241,11 +244,13 @@ async def run_cycle():
             await save(app_name, test_name, ok, details, ms)
 
         # Guardian bot
-        if has_guardian:
+        if has_guardian and ENABLE_GUARDIAN_TESTS:
             for test_name, ok, details, ms in await test_guardian(app_name, domain):
                 total += 1
                 passed_n += ok; failed_n += not ok
                 await save(app_name, test_name, ok, details, ms)
+        elif has_guardian:
+            log.info(f"  ⏭️ {app_name}/guardian_ai: skipped (ENABLE_GUARDIAN_TESTS=false)")
 
     log.info(f"🔬 Done: {passed_n}/{total} passed | {failed_n} failed")
     if failed_n > 0:
@@ -261,7 +266,8 @@ async def main():
     log.info("🔬 SmokeTester v3 starting")
     log.info(f"   Apps: {len(APP_SUITE)} | Interval: {CHECK_INTERVAL}s")
     log.info(f"   Supabase: {'✅' if SUPABASE_KEY else '❌'}")
-    log.info(f"   AI validation: {'✅' if ANTHROPIC_KEY else '❌'}")
+    log.info("   AI validation: local response heuristics only")
+    log.info(f"   Guardian POST tests: {'ENABLED' if ENABLE_GUARDIAN_TESTS else 'DISABLED (safe default)'}")
     while True:
         try:
             await run_cycle()
