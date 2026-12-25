@@ -1,2 +1,10 @@
 __pycache__/
 *.pyc
+node_modules/
+dist/
+build/
+target/
+.venv/
+venv/
+.env
+.DS_Store
